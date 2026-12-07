@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: cachix/install-nix-action@v31
         with:
@@ -22,11 +24,9 @@ jobs:
       - name: Update flake.lock and commit
         env:
           DEFAULT_BRANCH: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           nix flake update
 
@@ -35,6 +35,16 @@ jobs:
             exit 0
           fi
 
-          git add flake.lock
-          git commit -m "chore(flake): daily flake.lock update"
-          git push origin "HEAD:${DEFAULT_BRANCH}"
+          # GitHub signs API-created commits; the expected SHA prevents overwriting a newer update.
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg branch "$DEFAULT_BRANCH" \
+            --arg head "$(git rev-parse HEAD)" --arg contents "$(base64 -w0 flake.lock)" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid } } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repository, branchName: $branch},
+                expectedHeadOid: $head,
+                message: {headline: "chore(flake): daily flake.lock update"},
+                fileChanges: {additions: [{path: "flake.lock", contents: $contents}]}
+              }}
+            }' | gh api graphql --input - --jq '.data.createCommitOnBranch.commit | select(.signature.isValid) | .oid' \
+            | grep -E '^[0-9a-f]{40}$'
